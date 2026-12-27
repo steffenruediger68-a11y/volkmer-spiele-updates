@@ -1,0 +1,12 @@
+{
+  "name": "button-of-death",
+  "main": "worker.js",
+  "compatibility_date": "2025-01-01",
+  "workers_dev": true,
+  "kv_namespaces": [
+    {
+      "binding": "BUTTON",
+      "id": "19bb2ea9d0f745c3a5a1fffa1e0adfd8"
+    }
+  ]
+}
