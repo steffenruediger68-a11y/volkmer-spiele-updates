@@ -1,4 +1,4 @@
-// PokerPalast Server-Schutz 3.19: Highscores + Multiplayer-
+// PokerPalast Server-Schutz 3.22: Highscores + Multiplayer-
 // Pruefung/Zaehlung auf dem Server, parallel zu Handy/MQTT.
 // MQTT/Handy bleibt Fallback: Der Server ist eine zusaetzliche
 // Pruefung, nie die alleinige Abhaengigkeit. Bei Ausfall oder
@@ -11,7 +11,7 @@
 //
 // Vertrag (App wird exakt dagegen gebaut):
 //   GET  /health -> {ok:true, service:'pokerpalast-schutz',
-//                    version:'3.19', kv:bool}
+//                    version:'3.22', kv:bool}
 //   POST /sync   JSON {id:'XXXX-XXXX', idHash:64hex, name,
 //     area:'online'|'computer', geld,bank,debt,xp,hands,wins,
 //     ts, msgId, save?:string<=200000}
@@ -107,21 +107,23 @@
 //   idHash als gespeichert wird mit 403 abgelehnt (Schutz
 //   gegen Fremd-Ueberschreiben per bekannter Spiele-ID);
 //   ehrliche App leitet den Hash stabil aus der ID ab.
-// - Freund einladen (3.17): 300 Geld Werber / 100 Geld Freund,
+// - Freund einladen (3.17, Deckel 3.22): 300 Geld Werber /
+//   100 Geld Freund, hoechstens 10 geworbene Freunde je Werber
+//   (max. 3.000 Geld), danach Claim-Ablehnung 'referral-cap',
 //   einmaliger Code (nur Hash auf dem Server), Gast/Selbst/
 //   gleiches Geraet zaehlt nie, Werbe-Gutschrift ist legitime
 //   Vermoegensaenderung in der Sprung-Erlaubnis. Parallel
 //   laeuft der Handy/MQTT-Weg; wer zuerst bestaetigt, zaehlt,
 //   der andere Weg sieht "schon eingeloest".
-// - Computer-Bonus (3.15): Gegen den Computer gibt es jeden
-//   Tag 300 Geld (Nachholen gedeckelt 30 Tage). Im Computer-
+// - Computer-Bonus (3.15, Balance 3.22): Gegen den Computer
+//   gibt es jeden Tag 100 Geld (Nachholen gedeckelt 30 Tage). Im Computer-
 //   Bereich zaehlt der Bonus als legitime Vermoegensaenderung
 //   zur Sprung-Erlaubnis, keine Auffaelligkeit.
 // - Erster Sync wird vertraut (Altspieler-Bestand), nur
 //   protokolliert. Danach deckelt die Sprung-Regel das
 //   Wachstum: vermoegen max. 20.000 + 20.000/Tag seit
 //   letztem Sync PLUS ehrliche gestaffelte Bankzinsen
-//   (3.15: erste 500 Geld 5 %/Tag, darueber 3 %/Tag, taeglich
+//   (3.22: erste 500 Geld 2 %/Tag, darueber 1 %/Tag, taeglich
 //   neu gestaffelt auf den gespeicherten Bankstand), xp max.
 //   5.000 + 5.000/Tag. Ehrliche Zinsen sind keine
 //   Auffaelligkeit; Millionen-Spruenge darueber hinaus schon.
@@ -133,7 +135,7 @@
 // - Rate-Limit ist Best-Effort pro Worker-Isolate, ohne
 //   KV-Schreibzugriffe dafuer.
 
-export const VERSION = '3.19';
+export const VERSION = '3.22';
 const SERVICE = 'pokerpalast-schutz';
 
 const MAX_GELD = 2000000; // geld, bank, debt je
@@ -157,11 +159,12 @@ const MAX_ANOMALIES = 100;
 const HAND_TTL_SECONDS = 7 * 86400;
 const STATS_FLUSH_EVERY = 20;
 const FUTURE_MS = 24 * 3600 * 1000; // ts max. 1 Tag Zukunft
-// Gestaffelte Bankzinsen (3.15): erste 500 Geld 5 %/Tag,
-// alles darueber 3 %/Tag (nur der Teil ueber 500).
+// Gestaffelte Bankzinsen (Balance 3.22): erste 500 Geld
+// 2 %/Tag, alles darueber 1 %/Tag (nur der Teil ueber 500).
+// Bestehende Guthaben bleiben, neue Saetze ab jetzt.
 const BANK_TIER_LIMIT = 500;
-const BANK_RATE_FIRST = 0.05;
-const BANK_RATE_REST = 0.03;
+const BANK_RATE_FIRST = 0.02;
+const BANK_RATE_REST = 0.01;
 // Ehrliche Zinsen auf den gespeicherten Bankstand fuer die
 // Zeit seit dem letzten Sync. Gutschrift ist taeglich
 // (Europe/Berlin), darum aufgerundete Tage: Ein Sync kurz vor
@@ -170,8 +173,9 @@ const BANK_RATE_REST = 0.03;
 // keine unbegrenzte Erlaubnis geben.
 const REFERRAL_INVITER_GELD = 300;
 const REFERRAL_FRIEND_GELD = 100;
+const REFERRAL_MAX_FRIENDS = 10;
 const MAX_REFERRAL_CREDITS = 100;
-const COMP_BONUS_PER_DAY = 300;
+const COMP_BONUS_PER_DAY = 100;
 const COMP_BONUS_MAX_DAYS = 30;
 function compBonusAllowance(area, daysElapsed) {
   if (area !== 'computer') return 0;
@@ -429,9 +433,11 @@ async function handleSync(request, kv, nowMs) {
       const credits = await kvGetJson(kv,
         'referral-credit:' + r.id);
       if (Array.isArray(credits))
-        referralAllow = credits.reduce((sum, c) =>
-          sum + (c && c.amount === REFERRAL_INVITER_GELD
-            ? REFERRAL_INVITER_GELD : 0), 0);
+        referralAllow = Math.min(
+          REFERRAL_MAX_FRIENDS * REFERRAL_INVITER_GELD,
+          credits.reduce((sum, c) =>
+            sum + (c && c.amount === REFERRAL_INVITER_GELD
+              ? REFERRAL_INVITER_GELD : 0), 0));
     }
     const allowV = Math.max(JUMP_VERMOEGEN_BASE,
       days * JUMP_VERMOEGEN_PER_DAY + JUMP_VERMOEGEN_BASE) +
@@ -724,6 +730,13 @@ async function handleReferralClaim(request, kv, nowMs) {
   const devKey = deviceHash ? 'referral-device:' + deviceHash : null;
   if (devKey && await kvGetJson(kv, devKey))
     return referralReject('device-used');
+  const creditKey0 = 'referral-credit:' + r.inviterId;
+  const oldCredits0 = await kvGetJson(kv, creditKey0);
+  const earnedFriends = Array.isArray(oldCredits0)
+    ? oldCredits0.filter((c) => c &&
+        c.amount === REFERRAL_INVITER_GELD).length : 0;
+  if (earnedFriends >= REFERRAL_MAX_FRIENDS)
+    return referralReject('referral-cap');
   const creditId = 'ref-' + codeHash.slice(0, 24);
   code.redeemedBy = r.newId;
   code.redeemedAt = nowMs;
@@ -736,9 +749,8 @@ async function handleReferralClaim(request, kv, nowMs) {
     await kv.put(devKey, JSON.stringify({
       newId: r.newId, at: nowMs,
     }));
-  const creditKey = 'referral-credit:' + r.inviterId;
-  const old = await kvGetJson(kv, creditKey);
-  const list = Array.isArray(old) ? old : [];
+  const creditKey = creditKey0;
+  const list = Array.isArray(oldCredits0) ? oldCredits0 : [];
   if (!list.some((c) => c && c.creditId === creditId))
     list.push({
       creditId, amount: REFERRAL_INVITER_GELD,
