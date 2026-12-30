@@ -6,3 +6,4 @@ workers_dev = true
 enabled = false
 [[kv_namespaces]]
 binding = "LOOPBANDE"
+id = "ad6ef777679b46f2a595947173196aa8"

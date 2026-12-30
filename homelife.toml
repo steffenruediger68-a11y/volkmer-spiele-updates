@@ -6,4 +6,4 @@ workers_dev = true
 enabled = false
 [[kv_namespaces]]
 binding = "RANKING"
-id = "3e9e1cae5b364bf3b30e7c9f2ba5a3a8"
+id = "ec25214321e84245b9fd80a3d26b0e2c"
