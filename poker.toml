@@ -6,3 +6,4 @@ workers_dev = true
 enabled = false
 [[kv_namespaces]]
 binding = "POKER"
+id = "0396246d7af8463aa81d4ef96003e156"

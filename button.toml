@@ -6,3 +6,4 @@ workers_dev = true
 enabled = false
 [[kv_namespaces]]
 binding = "BUTTON"
+id = "ebaf0fdbb6b14ed7a25c4cdadcf9ba4c"

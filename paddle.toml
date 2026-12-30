@@ -6,3 +6,4 @@ workers_dev = true
 enabled = false
 [[kv_namespaces]]
 binding = "PADDLE"
+id = "2fed52c329dc48e89903ce1e9cf8de39"

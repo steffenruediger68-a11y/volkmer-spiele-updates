@@ -6,3 +6,4 @@ workers_dev = true
 enabled = false
 [[kv_namespaces]]
 binding = "SCHIFFE"
+id = "6f251afdbdab448da1de5c03581d9005"
