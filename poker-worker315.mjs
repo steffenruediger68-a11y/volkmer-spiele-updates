@@ -1,4 +1,4 @@
-// PokerPalast Server-Schutz 3.15: Highscores + Multiplayer-
+// PokerPalast Server-Schutz 3.17: Highscores + Multiplayer-
 // Pruefung/Zaehlung auf dem Server, parallel zu Handy/MQTT.
 // MQTT/Handy bleibt Fallback: Der Server ist eine zusaetzliche
 // Pruefung, nie die alleinige Abhaengigkeit. Bei Ausfall oder
@@ -11,7 +11,7 @@
 //
 // Vertrag (App wird exakt dagegen gebaut):
 //   GET  /health -> {ok:true, service:'pokerpalast-schutz',
-//                    version:'3.15', kv:bool}
+//                    version:'3.17', kv:bool}
 //   POST /sync   JSON {id:'XXXX-XXXX', idHash:64hex, name,
 //     area:'online'|'computer', geld,bank,debt,xp,hands,wins,
 //     ts, msgId, save?:string<=200000}
@@ -42,6 +42,24 @@
 //     sonst flagged + protokolliert, nicht als gueltig gezaehlt.
 //     Replay handId -> duplicate (KV hand:<handId>, TTL 7 Tage,
 //     nur gueltige Haende werden geschrieben).
+//   POST /referral/create {id,idHash,codeHash,deviceHash,msgId,ts}
+//     -> {ok:true, stored} Code-Hash an die eigene Spiele-ID
+//        binden (Player-Record muss existieren, idHash muss
+//        passen). Nur der Hash, nie der Code selbst.
+//   POST /referral/claim {codeHash,inviterId,newId,newIdHash,
+//     guest,deviceHash,msgId,ts}
+//     -> {ok:true, friendGeld:100, inviterGeld:300} einmalig:
+//        Code frei, neuer Spieler, kein Gast, nicht selbst,
+//        nicht gleiches Geraet, Geraet/Spieler noch nie geworben.
+//        Ablehnung {ok:false, reason} ohne Gutschrift.
+//        Replay gleicher Spieler+Code vor Ack: friendGeld 100
+//        erneut (App gutschreibt lokal nur einmal), danach 0.
+//   GET  /referral/status?id=&idHash=
+//     -> {ok:true, credits:[{creditId,amount:300,at}]} offene
+//        Werbe-Gutschriften fuer den Werber (idHash-geprueft).
+//   POST /referral/ack {id,idHash,creditIds?,codeHash?,msgId,ts}
+//     -> {ok:true} Gutschriften als angewendet markieren bzw.
+//        Freund-Gutschrift bestaetigen.
 //   GET  /anomalies -> {ok:true, count, recent:[letzte 20,
 //     neueste zuerst, ohne volle ID]}
 // Fehler: {ok:false, error} mit 400/403/404/405/413/429/503.
@@ -57,6 +75,13 @@
 //     idMaskiert,detail}; Write nur bei Auffaelligkeit
 //     (alle Typen eines Vorgangs in einem Write).
 //   hand:<handId>  nur gueltige Haende, expirationTtl 7 Tage.
+//   referral-code:<codeHash> {inviterId,deviceHash,createdAt,
+//     redeemedBy,redeemedAt,creditId,friendAck} ein Write bei
+//     Create, einer bei Claim.
+//   referral-by:<newId> / referral-device:<deviceHash>:
+//     einmal geworben pro Spieler/Geraet (je ein Write/Claim).
+//   referral-credit:<inviterId> Liste max. 100 {creditId,
+//     amount:300,at,applied} (ein Write/Claim, einer/Ack).
 //   stats  {handsChecked, updated}: Zaehler wird im Isolate
 //     gesammelt und erst alle 20 gueltigen Haende geschrieben
 //     (1 Write statt 20; Naeherungswert, Isolate-Neustart kann
@@ -68,6 +93,12 @@
 //   idHash als gespeichert wird mit 403 abgelehnt (Schutz
 //   gegen Fremd-Ueberschreiben per bekannter Spiele-ID);
 //   ehrliche App leitet den Hash stabil aus der ID ab.
+// - Freund einladen (3.17): 300 Geld Werber / 100 Geld Freund,
+//   einmaliger Code (nur Hash auf dem Server), Gast/Selbst/
+//   gleiches Geraet zaehlt nie, Werbe-Gutschrift ist legitime
+//   Vermoegensaenderung in der Sprung-Erlaubnis. Parallel
+//   laeuft der Handy/MQTT-Weg; wer zuerst bestaetigt, zaehlt,
+//   der andere Weg sieht "schon eingeloest".
 // - Computer-Bonus (3.15): Gegen den Computer gibt es jeden
 //   Tag 300 Geld (Nachholen gedeckelt 30 Tage). Im Computer-
 //   Bereich zaehlt der Bonus als legitime Vermoegensaenderung
@@ -88,7 +119,7 @@
 // - Rate-Limit ist Best-Effort pro Worker-Isolate, ohne
 //   KV-Schreibzugriffe dafuer.
 
-export const VERSION = '3.15';
+export const VERSION = '3.17';
 const SERVICE = 'pokerpalast-schutz';
 
 const MAX_GELD = 2000000; // geld, bank, debt je
@@ -123,6 +154,9 @@ const BANK_RATE_REST = 0.03;
 // Mitternacht und der naechste kurz danach darf eine volle
 // Tagesgutschrift enthalten. Gedeckelt, damit lange Pausen
 // keine unbegrenzte Erlaubnis geben.
+const REFERRAL_INVITER_GELD = 300;
+const REFERRAL_FRIEND_GELD = 100;
+const MAX_REFERRAL_CREDITS = 100;
 const COMP_BONUS_PER_DAY = 300;
 const COMP_BONUS_MAX_DAYS = 30;
 function compBonusAllowance(area, daysElapsed) {
@@ -373,9 +407,21 @@ async function handleSync(request, kv, nowMs) {
     const days = Math.max(0, (r.ts - prev.ts) / 86400000);
     const interestAllow = bankInterestAllowance(prev.bank, days);
     const bonusAllow = compBonusAllowance(r.area, days);
+    // Freund einladen (3.17): ehrliche Werbe-Gutschriften
+    // (300 Geld je geworbenem Freund) sind legitime Aenderung,
+    // keine Auffaelligkeit. Nur Online-Bereich.
+    let referralAllow = 0;
+    if (r.area === 'online') {
+      const credits = await kvGetJson(kv,
+        'referral-credit:' + r.id);
+      if (Array.isArray(credits))
+        referralAllow = credits.reduce((sum, c) =>
+          sum + (c && c.amount === REFERRAL_INVITER_GELD
+            ? REFERRAL_INVITER_GELD : 0), 0);
+    }
     const allowV = Math.max(JUMP_VERMOEGEN_BASE,
       days * JUMP_VERMOEGEN_PER_DAY + JUMP_VERMOEGEN_BASE) +
-      interestAllow + bonusAllow;
+      interestAllow + bonusAllow + referralAllow;
     const jumpV = vermoegen - vermoegenOf(prev);
     if (jumpV > allowV)
       anomalies.push(anomaly(nowMs, 'vermoegen-sprung',
@@ -579,6 +625,172 @@ async function handleHand(request, kv, nowMs) {
   return json({ ok: true, stored: true });
 }
 
+
+function referralReject(reason, status) {
+  return json({ ok: false, reason }, status || 200);
+}
+async function referralPlayerOk(kv, id, idHash) {
+  const rec = await kvGetJson(kv, 'player:online:' + id);
+  if (!rec) return null;
+  return rec.idHash === idHash ? rec : false;
+}
+async function handleReferralCreate(request, kv, nowMs) {
+  const { body: r, error } = await readJsonBody(request, MAX_HAND_BODY);
+  if (error) return error;
+  if (!validId(r.id)) return bad('id ungueltig');
+  const idHash = normHash(r.idHash);
+  const codeHash = normHash(r.codeHash);
+  if (!idHash || !codeHash) return bad('hash ungueltig');
+  const deviceHash = r.deviceHash ? normHash(r.deviceHash) : '';
+  if (r.deviceHash && !deviceHash) return bad('deviceHash ungueltig');
+  if (!validTs(r.ts, nowMs)) return bad('ts ungueltig');
+  if (!token(r.msgId)) return bad('msgId ungueltig');
+  const player = await referralPlayerOk(kv, r.id, idHash);
+  if (player === null) return referralReject('erst-sync', 409);
+  if (player === false) return bad('idHash passt nicht', 403);
+  const key = 'referral-code:' + codeHash;
+  const existing = await kvGetJson(kv, key);
+  if (existing) {
+    if (existing.inviterId !== r.id)
+      return referralReject('code-fremd', 409);
+    return json({ ok: true, stored: false, duplicate: true });
+  }
+  await kv.put(key, JSON.stringify({
+    inviterId: r.id, deviceHash: deviceHash || null,
+    createdAt: nowMs, redeemedBy: null, redeemedAt: 0,
+    creditId: null, friendAck: false,
+  }));
+  return json({ ok: true, stored: true });
+}
+async function handleReferralClaim(request, kv, nowMs) {
+  const { body: r, error } = await readJsonBody(request, MAX_HAND_BODY);
+  if (error) return error;
+  const codeHash = normHash(r.codeHash);
+  if (!codeHash) return bad('codeHash ungueltig');
+  if (!validId(r.inviterId) || !validId(r.newId))
+    return bad('id ungueltig');
+  const newIdHash = normHash(r.newIdHash);
+  if (!newIdHash) return bad('newIdHash ungueltig');
+  const deviceHash = r.deviceHash ? normHash(r.deviceHash) : '';
+  if (r.deviceHash && !deviceHash) return bad('deviceHash ungueltig');
+  if (!validTs(r.ts, nowMs)) return bad('ts ungueltig');
+  if (!token(r.msgId)) return bad('msgId ungueltig');
+  if (r.guest) {
+    await logAnomalies(kv, [anomaly(nowMs, 'referral-gast',
+      'online', r.newId, 'Gast-Claim abgelehnt')]);
+    return referralReject('guest');
+  }
+  if (r.newId === r.inviterId) {
+    await logAnomalies(kv, [anomaly(nowMs, 'referral-selbst',
+      'online', r.newId, 'Selbst-Werbung abgelehnt')]);
+    return referralReject('self');
+  }
+  const key = 'referral-code:' + codeHash;
+  const code = await kvGetJson(kv, key);
+  if (!code || code.inviterId !== r.inviterId)
+    return referralReject('code-unknown');
+  if (code.redeemedBy) {
+    if (code.redeemedBy === r.newId)
+      return json({
+        ok: true, duplicate: true,
+        friendGeld: code.friendAck ? 0 : REFERRAL_FRIEND_GELD,
+        inviterGeld: REFERRAL_INVITER_GELD,
+      });
+    return referralReject('already-redeemed');
+  }
+  const byKey = 'referral-by:' + r.newId;
+  if (await kvGetJson(kv, byKey))
+    return referralReject('already-referred');
+  if (deviceHash && code.deviceHash &&
+      deviceHash === code.deviceHash) {
+    await logAnomalies(kv, [anomaly(nowMs, 'referral-gleiches-geraet',
+      'online', r.newId, 'Gleiches Geraet wie Werber')]);
+    return referralReject('same-device');
+  }
+  const devKey = deviceHash ? 'referral-device:' + deviceHash : null;
+  if (devKey && await kvGetJson(kv, devKey))
+    return referralReject('device-used');
+  const creditId = 'ref-' + codeHash.slice(0, 24);
+  code.redeemedBy = r.newId;
+  code.redeemedAt = nowMs;
+  code.creditId = creditId;
+  await kv.put(key, JSON.stringify(code));
+  await kv.put(byKey, JSON.stringify({
+    inviterId: r.inviterId, codeHash, at: nowMs,
+  }));
+  if (devKey)
+    await kv.put(devKey, JSON.stringify({
+      newId: r.newId, at: nowMs,
+    }));
+  const creditKey = 'referral-credit:' + r.inviterId;
+  const old = await kvGetJson(kv, creditKey);
+  const list = Array.isArray(old) ? old : [];
+  if (!list.some((c) => c && c.creditId === creditId))
+    list.push({
+      creditId, amount: REFERRAL_INVITER_GELD,
+      at: nowMs, applied: false,
+    });
+  await kv.put(creditKey,
+    JSON.stringify(list.slice(-MAX_REFERRAL_CREDITS)));
+  return json({
+    ok: true, friendGeld: REFERRAL_FRIEND_GELD,
+    inviterGeld: REFERRAL_INVITER_GELD,
+  });
+}
+async function handleReferralStatus(url, kv) {
+  const id = url.searchParams.get('id') || '';
+  const idHash = normHash(url.searchParams.get('idHash') || '');
+  if (!validId(id)) return bad('id ungueltig');
+  if (!idHash) return bad('idHash ungueltig');
+  const player = await referralPlayerOk(kv, id, idHash);
+  if (player === null) return bad('nicht gefunden', 404);
+  if (player === false) return bad('idHash passt nicht', 403);
+  const list = await kvGetJson(kv, 'referral-credit:' + id);
+  const credits = (Array.isArray(list) ? list : [])
+    .filter((c) => c && !c.applied &&
+      c.amount === REFERRAL_INVITER_GELD)
+    .map((c) => ({
+      creditId: c.creditId, amount: c.amount, at: c.at,
+    }));
+  return json({ ok: true, credits });
+}
+async function handleReferralAck(request, kv, nowMs) {
+  const { body: r, error } = await readJsonBody(request, MAX_HAND_BODY);
+  if (error) return error;
+  if (!validId(r.id)) return bad('id ungueltig');
+  const idHash = normHash(r.idHash);
+  if (!idHash) return bad('idHash ungueltig');
+  if (!validTs(r.ts, nowMs)) return bad('ts ungueltig');
+  if (!token(r.msgId)) return bad('msgId ungueltig');
+  const player = await referralPlayerOk(kv, r.id, idHash);
+  if (player === null) return referralReject('erst-sync', 409);
+  if (player === false) return bad('idHash passt nicht', 403);
+  let changed = false;
+  if (Array.isArray(r.creditIds) && r.creditIds.length) {
+    const creditKey = 'referral-credit:' + r.id;
+    const list = await kvGetJson(kv, creditKey);
+    if (Array.isArray(list)) {
+      list.forEach((c) => {
+        if (c && r.creditIds.includes(c.creditId) && !c.applied) {
+          c.applied = true; changed = true;
+        }
+      });
+      if (changed) await kv.put(creditKey, JSON.stringify(list));
+    }
+  }
+  const codeHash = r.codeHash ? normHash(r.codeHash) : '';
+  if (codeHash) {
+    const key = 'referral-code:' + codeHash;
+    const code = await kvGetJson(kv, key);
+    if (code && code.redeemedBy === r.id && !code.friendAck) {
+      code.friendAck = true;
+      await kv.put(key, JSON.stringify(code));
+      changed = true;
+    }
+  }
+  return json({ ok: true, stored: changed });
+}
+
 async function handleAnomalies(kv) {
   const list = await kvGetJson(kv, 'anomalies:latest');
   const all = Array.isArray(list) ? list : [];
@@ -607,6 +819,8 @@ export async function handle(request, env) {
   const routes = {
     '/health': 'GET', '/sync': 'POST', '/player': 'GET',
     '/topten': 'GET', '/hand': 'POST', '/anomalies': 'GET',
+    '/referral/create': 'POST', '/referral/claim': 'POST',
+    '/referral/status': 'GET', '/referral/ack': 'POST',
   };
   if (!(path in routes)) return bad('nicht gefunden', 404);
   if (request.method !== routes[path]) return bad('Methode', 405);
@@ -627,6 +841,14 @@ export async function handle(request, env) {
     if (path === '/topten') return await handleTopten(url, kv);
     if (path === '/hand') return await handleHand(request, kv, nowMs);
     if (path === '/anomalies') return await handleAnomalies(kv);
+    if (path === '/referral/create')
+      return await handleReferralCreate(request, kv, nowMs);
+    if (path === '/referral/claim')
+      return await handleReferralClaim(request, kv, nowMs);
+    if (path === '/referral/status')
+      return await handleReferralStatus(url, kv);
+    if (path === '/referral/ack')
+      return await handleReferralAck(request, kv, nowMs);
   } catch (e) {
     // Z. B. KV-Free-Limit erreicht: App faellt auf Handy/MQTT
     // zurueck, nichts geht verloren.
