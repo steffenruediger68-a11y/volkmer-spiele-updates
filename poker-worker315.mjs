@@ -1,4 +1,4 @@
-// PokerPalast Server-Schutz 3.17: Highscores + Multiplayer-
+// PokerPalast Server-Schutz 3.19: Highscores + Multiplayer-
 // Pruefung/Zaehlung auf dem Server, parallel zu Handy/MQTT.
 // MQTT/Handy bleibt Fallback: Der Server ist eine zusaetzliche
 // Pruefung, nie die alleinige Abhaengigkeit. Bei Ausfall oder
@@ -11,7 +11,7 @@
 //
 // Vertrag (App wird exakt dagegen gebaut):
 //   GET  /health -> {ok:true, service:'pokerpalast-schutz',
-//                    version:'3.17', kv:bool}
+//                    version:'3.19', kv:bool}
 //   POST /sync   JSON {id:'XXXX-XXXX', idHash:64hex, name,
 //     area:'online'|'computer', geld,bank,debt,xp,hands,wins,
 //     ts, msgId, save?:string<=200000}
@@ -60,6 +60,17 @@
 //   POST /referral/ack {id,idHash,creditIds?,codeHash?,msgId,ts}
 //     -> {ok:true} Gutschriften als angewendet markieren bzw.
 //        Freund-Gutschrift bestaetigen.
+//   POST /table-host {tableId,oldHostId,newHostId,newHostName,
+//     epoch,order:[Spiele-IDs in Beitrittsreihenfolge],reason,
+//     ts,msgId} -> {ok:true,stored,hostId,hostName,epoch,
+//     duplicate?,anomaly?} Host-Uebergabe-Kette (3.19): genau
+//     ein Host je Tisch/Epoche, hoehere Epoche gewinnt, doppelte
+//     Claims gleicher Epoche entscheidet die Beitrittsreihe
+//     (fruehester Mensch), Widerspruch wird als Auffaelligkeit
+//     protokolliert, nie still ueberschrieben. Handy/MQTT
+//     laeuft parallel, Server-Ausfall blockiert nichts.
+//   GET  /table-host?tableId= -> {ok:true,hostId,hostName,
+//     epoch,order,updated} oder 404.
 //   GET  /anomalies -> {ok:true, count, recent:[letzte 20,
 //     neueste zuerst, ohne volle ID]}
 // Fehler: {ok:false, error} mit 400/403/404/405/413/429/503.
@@ -80,6 +91,9 @@
 //     Create, einer bei Claim.
 //   referral-by:<newId> / referral-device:<deviceHash>:
 //     einmal geworben pro Spieler/Geraet (je ein Write/Claim).
+//   table-host:<tableId> {hostId,hostName,epoch,order,
+//     oldHostId,reason,updated,msgIds} TTL 1 Tag, ein Write je
+//     Uebergabe (nicht je Aktion).
 //   referral-credit:<inviterId> Liste max. 100 {creditId,
 //     amount:300,at,applied} (ein Write/Claim, einer/Ack).
 //   stats  {handsChecked, updated}: Zaehler wird im Isolate
@@ -119,7 +133,7 @@
 // - Rate-Limit ist Best-Effort pro Worker-Isolate, ohne
 //   KV-Schreibzugriffe dafuer.
 
-export const VERSION = '3.17';
+export const VERSION = '3.19';
 const SERVICE = 'pokerpalast-schutz';
 
 const MAX_GELD = 2000000; // geld, bank, debt je
@@ -791,6 +805,96 @@ async function handleReferralAck(request, kv, nowMs) {
   return json({ ok: true, stored: changed });
 }
 
+/* Host handover chain (3.19): exactly one host per table and
+   epoch beside the MQTT phone way. Higher epoch (later link in
+   the chain) wins; competing claims of the same epoch are
+   decided by the join row (earliest human), and every real
+   contradiction is logged as an anomaly, never silently
+   overwritten. One KV write per handover, TTL one day. */
+const TABLE_HOST_TTL_SECONDS = 86400;
+function hostRank(order, a, b) {
+  const list = Array.isArray(order) ? order : [];
+  const ia = list.indexOf(a), ib = list.indexOf(b);
+  if (ia < 0 || ib < 0) return null;
+  return ia < ib ? a : b;
+}
+async function handleTableHost(request, kv, nowMs) {
+  const { body: r, error } = await readJsonBody(request, MAX_HAND_BODY);
+  if (error) return error;
+  const tableId = token(r.tableId);
+  if (!tableId) return bad('tableId ungueltig');
+  if (!validId(r.newHostId)) return bad('newHostId ungueltig');
+  const oldHostId = r.oldHostId ? String(r.oldHostId) : '';
+  if (oldHostId && !validId(oldHostId)) return bad('oldHostId ungueltig');
+  if (!intIn(r.epoch, 0, 100000)) return bad('epoch unplausibel');
+  const order = Array.isArray(r.order)
+    ? r.order.filter((id) => validId(id)).slice(0, 6) : [];
+  const hostName = cleanName(r.newHostName);
+  if (hostName === null) return bad('newHostName ungueltig');
+  const reason = typeof r.reason === 'string'
+    ? r.reason.replace(/[^a-z-]/gi, '').slice(0, 24) : 'leave';
+  if (!validTs(r.ts, nowMs)) return bad('ts unplausibel');
+  const msgId = token(r.msgId);
+  if (!msgId) return bad('msgId ungueltig');
+
+  const key = 'table-host:' + tableId;
+  const prev = await kvGetJson(kv, key);
+  const view = (rec, extra) => json(Object.assign({
+    ok: true, hostId: rec.hostId, hostName: rec.hostName,
+    epoch: rec.epoch, order: rec.order || [],
+  }, extra || {}));
+  if (prev && Array.isArray(prev.msgIds) && prev.msgIds.includes(msgId))
+    return view(prev, { stored: false, duplicate: true });
+
+  const store = async (hostId, name, ord) => {
+    const rec = {
+      hostId, hostName: name, epoch: r.epoch,
+      order: ord && ord.length ? ord : order,
+      oldHostId, reason, updated: nowMs,
+      msgIds: ((prev && prev.msgIds) || []).concat([msgId]).slice(-30),
+    };
+    await kv.put(key, JSON.stringify(rec),
+      { expirationTtl: TABLE_HOST_TTL_SECONDS });
+    return rec;
+  };
+
+  if (!prev || r.epoch > prev.epoch) {
+    const rec = await store(r.newHostId, hostName, order);
+    return view(rec, { stored: true });
+  }
+  if (r.epoch < prev.epoch) {
+    await logAnomalies(kv, [anomaly(nowMs, 'host-alt', 'online',
+      r.newHostId, 'Alter Host-Claim Epoche ' + r.epoch +
+      ' gegen ' + prev.epoch + ' abgelehnt')]);
+    return view(prev, { stored: false, anomaly: 'host-alt' });
+  }
+  /* Same epoch: same host is a duplicate, a different host is
+     a double claim - the join row decides. */
+  if (prev.hostId === r.newHostId)
+    return view(prev, { stored: false, duplicate: true });
+  const winner = hostRank(prev.order, prev.hostId, r.newHostId) ||
+    hostRank(order, prev.hostId, r.newHostId) || prev.hostId;
+  await logAnomalies(kv, [anomaly(nowMs, 'host-doppelt', 'online',
+    r.newHostId, 'Doppelter Host-Claim Epoche ' + r.epoch +
+    ', Beitrittsreihe entscheidet')]);
+  if (winner === r.newHostId) {
+    const rec = await store(r.newHostId, hostName,
+      (prev.order && prev.order.length) ? prev.order : order);
+    return view(rec, { stored: true, anomaly: 'host-doppelt' });
+  }
+  return view(prev, { stored: false, anomaly: 'host-doppelt' });
+}
+async function handleTableHostGet(url, kv) {
+  const tableId = token(url.searchParams.get('tableId') || '');
+  if (!tableId) return bad('tableId ungueltig');
+  const rec = await kvGetJson(kv, 'table-host:' + tableId);
+  if (!rec) return bad('nicht gefunden', 404);
+  return json({
+    ok: true, hostId: rec.hostId, hostName: rec.hostName,
+    epoch: rec.epoch, order: rec.order || [], updated: rec.updated,
+  });
+}
+
 async function handleAnomalies(kv) {
   const list = await kvGetJson(kv, 'anomalies:latest');
   const all = Array.isArray(list) ? list : [];
@@ -821,9 +925,13 @@ export async function handle(request, env) {
     '/topten': 'GET', '/hand': 'POST', '/anomalies': 'GET',
     '/referral/create': 'POST', '/referral/claim': 'POST',
     '/referral/status': 'GET', '/referral/ack': 'POST',
+    '/table-host': null, // GET + POST, checked below
   };
   if (!(path in routes)) return bad('nicht gefunden', 404);
-  if (request.method !== routes[path]) return bad('Methode', 405);
+  if (path === '/table-host') {
+    if (request.method !== 'GET' && request.method !== 'POST')
+      return bad('Methode', 405);
+  } else if (request.method !== routes[path]) return bad('Methode', 405);
   if (path === '/health')
     return json({
       ok: true, service: SERVICE, version: VERSION, kv: !!kv,
@@ -849,6 +957,10 @@ export async function handle(request, env) {
       return await handleReferralStatus(url, kv);
     if (path === '/referral/ack')
       return await handleReferralAck(request, kv, nowMs);
+    if (path === '/table-host' && request.method === 'POST')
+      return await handleTableHost(request, kv, nowMs);
+    if (path === '/table-host')
+      return await handleTableHostGet(url, kv);
   } catch (e) {
     // Z. B. KV-Free-Limit erreicht: App faellt auf Handy/MQTT
     // zurueck, nichts geht verloren.
