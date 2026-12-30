@@ -1,4 +1,4 @@
-// PokerPalast Server-Schutz 3.22: Highscores + Multiplayer-
+// PokerPalast Server-Schutz 3.23: Highscores + Multiplayer-
 // Pruefung/Zaehlung auf dem Server, parallel zu Handy/MQTT.
 // MQTT/Handy bleibt Fallback: Der Server ist eine zusaetzliche
 // Pruefung, nie die alleinige Abhaengigkeit. Bei Ausfall oder
@@ -11,7 +11,7 @@
 //
 // Vertrag (App wird exakt dagegen gebaut):
 //   GET  /health -> {ok:true, service:'pokerpalast-schutz',
-//                    version:'3.22', kv:bool}
+//                    version:'3.23', kv:bool}
 //   POST /sync   JSON {id:'XXXX-XXXX', idHash:64hex, name,
 //     area:'online'|'computer', geld,bank,debt,xp,hands,wins,
 //     ts, msgId, save?:string<=200000}
@@ -115,10 +115,19 @@
 //   Vermoegensaenderung in der Sprung-Erlaubnis. Parallel
 //   laeuft der Handy/MQTT-Weg; wer zuerst bestaetigt, zaehlt,
 //   der andere Weg sieht "schon eingeloest".
-// - Computer-Bonus (3.15, Balance 3.22): Gegen den Computer
-//   gibt es jeden Tag 100 Geld (Nachholen gedeckelt 30 Tage). Im Computer-
-//   Bereich zaehlt der Bonus als legitime Vermoegensaenderung
-//   zur Sprung-Erlaubnis, keine Auffaelligkeit.
+// - Computer-Bonus (3.15; 3.23 wieder 300/Tag): Gegen den
+//   Computer gibt es jeden Tag 300 Geld, aber nur fuer heute
+//   und gestern (48-Stunden-Regel, max. 600 Geld pro
+//   Gutschrift, aeltere Tage verfallen). Im Computer-Bereich
+//   zaehlt der Bonus als legitime Vermoegensaenderung zur
+//   Sprung-Erlaubnis, keine Auffaelligkeit.
+// - Keine Computer-Bank (3.23): Die Bank ist nur noch
+//   online. Computer-Syncs speichern bank immer als 0. Die
+//   einmalige Auszahlung des alten Computer-Bankguthabens
+//   aufs Computer-Geld aendert das Vermoegen nicht (geld+bank
+//   wird zu geld), Zinsen bis zur Auszahlung deckt die
+//   Zins-Erlaubnis auf den gespeicherten alten Bankstand -
+//   keine Auffaelligkeit.
 // - Erster Sync wird vertraut (Altspieler-Bestand), nur
 //   protokolliert. Danach deckelt die Sprung-Regel das
 //   Wachstum: vermoegen max. 20.000 + 20.000/Tag seit
@@ -135,7 +144,7 @@
 // - Rate-Limit ist Best-Effort pro Worker-Isolate, ohne
 //   KV-Schreibzugriffe dafuer.
 
-export const VERSION = '3.22';
+export const VERSION = '3.23';
 const SERVICE = 'pokerpalast-schutz';
 
 const MAX_GELD = 2000000; // geld, bank, debt je
@@ -175,8 +184,8 @@ const REFERRAL_INVITER_GELD = 300;
 const REFERRAL_FRIEND_GELD = 100;
 const REFERRAL_MAX_FRIENDS = 10;
 const MAX_REFERRAL_CREDITS = 100;
-const COMP_BONUS_PER_DAY = 100;
-const COMP_BONUS_MAX_DAYS = 30;
+const COMP_BONUS_PER_DAY = 300;
+const COMP_BONUS_MAX_DAYS = 2; // heute + gestern (48h), max. 600
 function compBonusAllowance(area, daysElapsed) {
   if (area !== 'computer') return 0;
   let days = Math.ceil(Math.max(0, daysElapsed));
@@ -419,7 +428,13 @@ async function handleSync(request, kv, nowMs) {
     });
   }
 
-  const vermoegen = vermoegenOf(r);
+  // Keine Computer-Bank seit 3.23: bank wird im Computer-
+  // Bereich immer als 0 gespeichert (App sendet schon 0, alte
+  // Clients werden ehrlich normalisiert). Die einmalige
+  // Auszahlung aendert vermoegen nicht, Zinsen darauf deckt
+  // bankInterestAllowance(prev.bank) unten.
+  const bank = r.area === 'computer' ? 0 : r.bank;
+  const vermoegen = r.geld + bank - r.debt;
   const anomalies = [];
   if (prev) {
     const days = Math.max(0, (r.ts - prev.ts) / 86400000);
@@ -475,7 +490,7 @@ async function handleSync(request, kv, nowMs) {
 
   const rec = {
     id: r.id, name, area: r.area,
-    geld: r.geld, bank: r.bank, debt: r.debt, xp: r.xp,
+    geld: r.geld, bank, debt: r.debt, xp: r.xp,
     vermoegen, hands: r.hands, wins: r.wins, ts: r.ts,
     idHash,
     // save weggelassen = alten Save behalten (Stats-Sync
