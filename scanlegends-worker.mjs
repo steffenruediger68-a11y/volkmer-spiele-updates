@@ -53,11 +53,11 @@ const SPECIES_CLASS = ['Krieger','Zauberer','Druide','Magier',
   'Nekromant','Mönch','Jäger','Schurke','Zauberer','Krieger','Schurke',
   'Paladin','Magier','Magier','Zauberer'];
 const CLASS_STATS = {
-  'Krieger':[1.0,1.25,['spott','schild','wut']],
-  'Paladin':[1.05,1.2,['spott','heilung','schild']],
+  'Krieger':[1.1,1.25,['spott','schild','wut']],
+  'Paladin':[0.95,1.2,['spott','heilung','schild']],
   'Mönch':[0.5,1.05,['heilung','segen','regen']],
   'Druide':[0.7,1.2,['heilung','regen','staerke']],
-  'Magier':[1.2,0.8,['flamme','frost','ziehen']],
+  'Magier':[1.1,0.8,['flamme','frost','ziehen']],
   'Zauberer':[1.1,0.9,['frost','ziehen','staerke']],
   'Jäger':[1.2,1.0,['sturm','gift','ziehen']],
   'Schurke':[1.25,0.75,['gift','sturm','wut']],
@@ -174,20 +174,22 @@ export function cardFromBarcode(codeKey) {
   const className = SPECIES_CLASS[species];
   const cls = CLASS_STATS[className];
   const ability = cls[2][ri(cls[2].length)];
-  let abilityValue = 2 + (tier >= 3 ? 1 : 0);
+  let abilityValue = 2;
   if (ability === 'ziehen') abilityValue = tier >= 2 ? 2 : 1;
-  if (ability === 'flamme') abilityValue = 2 + (tier >= 2 ? 1 : 0);
-  if (ability === 'heilung') abilityValue = 2 + (tier >= 2 ? 1 : 0);
-  if (ability === 'segen') abilityValue = 3 + tier;
-  const manaRanges = [[1,5],[3,7],[5,9],[7,10]];
+  if (ability === 'flamme') abilityValue = 2 + (tier >= 3 ? 1 : 0);
+  if (ability === 'heilung') abilityValue = 2 + (tier >= 3 ? 1 : 0);
+  if (ability === 'segen') abilityValue = 3 + Math.min(tier, 1);
+  const manaRanges = [[1,4],[2,5],[3,6],[4,7]];
   const mr = manaRanges[tier];
   const mana = mr[0] + ri(mr[1] - mr[0] + 1);
   // 3.49 Balance wie App: gleiches Budget, kein Meta-Barcode
   const budget = 12 + ri(3);
   const atkShare = 0.40 + r() * 0.15;
-  const attack = Math.max(1, Math.round(budget * atkShare * cls[0]));
-  const health = Math.max(1,
-    Math.round((budget - budget * atkShare) * cls[1]));
+  const rawAtk = budget * atkShare * cls[0];
+  const rawHp = (budget - budget * atkShare) * cls[1];
+  const norm = budget / (rawAtk + rawHp);
+  const attack = Math.max(1, Math.round(rawAtk * norm));
+  const health = Math.max(1, Math.round(rawHp * norm));
   const namePre = NAME_PRE[ri(NAME_PRE.length)];
   const nameSuf = NAME_SUF[ri(NAME_SUF.length)];
   return {key, rarity: RARITY_IDS[tier], tier, species,
@@ -254,7 +256,7 @@ export function validateCards(r) {
       return 'Kartenpunkte manipuliert';
     if (c.level !== level ||
         c.effAttack !== real.attack + p.stats.atk ||
-        c.effHealth !== real.health + p.stats.hp * 2 ||
+        c.effHealth !== real.health + p.stats.hp ||
         c.effMana !== Math.max(1, real.mana - p.stats.mana))
       return 'Kartenwerte manipuliert';
   }
@@ -362,7 +364,7 @@ export async function handle(request, env) {
   if (request.method === 'OPTIONS') return json({ok: true});
   if (url.pathname === '/health' && request.method === 'GET')
     return json({ok: true, service: 'scanlegends-schutz',
-      version: '2.97', chronik: true, matchCheck: true});
+      version: '2.98', chronik: true, matchCheck: true});
   const kv = env.RANKING;
   if (!kv) return json({ok: false, error: 'KV fehlt'}, 500);
   if (url.pathname === '/ranking' && request.method === 'GET') {
