@@ -11,7 +11,7 @@
 //
 // Vertrag (App wird exakt dagegen gebaut):
 //   GET  /health -> {ok:true, service:'pokerpalast-schutz',
-//                    version:'3.34', kv:bool}
+//                    version:'3.35', kv:bool}
 //   POST /sync   JSON {id:'XXXX-XXXX', idHash:64hex, name,
 //     area:'online'|'computer', geld,bank,debt,credit,xp,
 //     hands,wins, ts, msgId, save?:string<=200000}
@@ -206,7 +206,7 @@
 // - Rate-Limit ist Best-Effort pro Worker-Isolate, ohne
 //   KV-Schreibzugriffe dafuer.
 
-export const VERSION = '3.34';
+export const VERSION = '3.35';
 const SERVICE = 'pokerpalast-schutz';
 
 const MAX_GELD = 2000000; // geld, bank, debt je
@@ -1317,7 +1317,8 @@ async function handleTourneyOpenJoin(request, kv, nowMs) {
     const rec = await kvGetJson(kv, 'tourney:' + id);
     if (rec && rec.status === 'open' && rec.slotKey === r.slotKey &&
         rec.players.length < 6) {
-      // 3.33: one stable slot per open table; the first
+      // 3.35: one stable slot per open table in total; mode
+      // (normal/tournament) is chosen at registration. 3.33: the first
       // registration set game type/stake. A different choice is
       // refused honestly (no player added, nothing charged by
       // the app) instead of silently seating at another stake.
