@@ -1,0 +1,11 @@
+name = "homelife-schutz"
+main = "homelife-schutz-worker.mjs"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+[observability]
+enabled = false
+
+[[kv_namespaces]]
+binding = "PAIRS"
+id = "467178f16a464f3994654a0be2737846"
