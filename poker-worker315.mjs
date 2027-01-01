@@ -206,7 +206,7 @@
 // - Rate-Limit ist Best-Effort pro Worker-Isolate, ohne
 //   KV-Schreibzugriffe dafuer.
 
-export const VERSION = '3.37';
+export const VERSION = '3.38';
 const SERVICE = 'pokerpalast-schutz';
 
 const MAX_GELD = 2000000; // geld, bank, debt je
