@@ -348,6 +348,34 @@ function rateLimited(player, limit, windowMs) {
   }
   return n > limit;
 }
+// 2.99 Sichere Kopplung (Pairing) zweier Handys: Das eine
+// Handy legt einen verschluesselten Blob unter dem
+// SHA-256-Hash des Kopplungscodes ab, das andere holt ihn
+// genau einmal ab. Der Server sieht nie Code oder Klartext
+// (nur Hash + Ciphertext-Blob) und loggt beides nie -
+// hier gibt es bewusst kein console.log. Ehrliche Grenze:
+// KV ist eventually consistent, Lesen+Loeschen ist nicht
+// atomar; zwei gleichzeitige Redeems aus verschiedenen
+// Regionen koennten theoretisch beide den Blob sehen.
+// Sequentiell gilt: zweites Redeem = 404. Fuer eine harte
+// Garantie braeuchte es ein Durable Object.
+const PAIR_BLOB_MAX = 600000;
+const PAIR_TTL_MAX = 900;
+function pairIp(request) {
+  // Nur cf-connecting-ip: von Cloudflare gesetzt und nicht
+  // faelschbar. x-forwarded-for waere spoofbar und wird
+  // ignoriert; ohne Header teilen sich alle einen Eimer.
+  return request.headers.get('cf-connecting-ip') || 'unknown';
+}
+function pairKeyHash(v) {
+  const s = String(v || '').toLowerCase();
+  return /^[0-9a-f]{64}$/.test(s) ? s : '';
+}
+function pairBlobOk(v) {
+  return typeof v === 'string' && v.length >= 4 &&
+    v.length <= PAIR_BLOB_MAX && v.length % 4 === 0 &&
+    /^[A-Za-z0-9+/]+={0,2}$/.test(v);
+}
 let rankingCache = null;
 let chronikCache = null;
 async function readJson(request, maxBytes) {
@@ -364,7 +392,8 @@ export async function handle(request, env) {
   if (request.method === 'OPTIONS') return json({ok: true});
   if (url.pathname === '/health' && request.method === 'GET')
     return json({ok: true, service: 'scanlegends-schutz',
-      version: '2.98', chronik: true, matchCheck: true});
+      version: '2.99', chronik: true, matchCheck: true,
+      pair: true});
   const kv = env.RANKING;
   if (!kv) return json({ok: false, error: 'KV fehlt'}, 500);
   if (url.pathname === '/ranking' && request.method === 'GET') {
@@ -581,6 +610,67 @@ export async function handle(request, env) {
       cardChecked: Array.isArray(r.cards), wins: p.wins,
       losses: p.losses,
       quotient: p.wins / Math.max(1, p.losses)});
+  }
+  // 2.99 Kopplung ablegen: {keyHash, blob, ttlSec?}.
+  // Rate-Limit pro IP nur im Isolate (wie oben ehrlich:
+  // mehrere Isolates zaehlen getrennt). Kein Ueberschreiben
+  // eines noch gueltigen Eintrags (409), damit niemand mit
+  // bekanntem Hash den Blob austauschen kann.
+  if (url.pathname === '/pair/create' && request.method === 'POST') {
+    if (rateLimited('pair-create:' + pairIp(request), 20, 3600000))
+      return json({ok: false, error: 'zu viele Versuche'}, 429);
+    const r = await readJson(request, PAIR_BLOB_MAX + 4096);
+    if (!r) return json({ok: false, error: 'kein JSON'}, 400);
+    const keyHash = pairKeyHash(r.keyHash);
+    if (!keyHash || !pairBlobOk(r.blob))
+      return json({ok: false, error: 'Kopplung ungültig'}, 400);
+    let ttlSec = PAIR_TTL_MAX;
+    if (r.ttlSec != null) {
+      if (typeof r.ttlSec !== 'number' ||
+          !Number.isFinite(r.ttlSec))
+        return json({ok: false, error: 'Kopplung ungültig'}, 400);
+      // KV expirationTtl braucht mind. 60 s; max. 900 s.
+      ttlSec = Math.min(PAIR_TTL_MAX,
+        Math.max(60, Math.floor(r.ttlSec)));
+    }
+    const key = 'pair:' + keyHash;
+    const raw = await kv.get(key);
+    if (raw) {
+      let old = null;
+      try { old = JSON.parse(raw); } catch (e) { /* kaputt: ersetzen */ }
+      if (old && old.exp > Date.now())
+        return json({ok: false, error: 'Code schon vergeben'}, 409);
+    }
+    const exp = Date.now() + ttlSec * 1000;
+    await kv.put(key, JSON.stringify({blob: r.blob, exp}),
+      {expirationTtl: ttlSec});
+    return json({ok: true, exp, ttlSec});
+  }
+  // 2.99 Kopplung abholen: {keyHash} -> {ok, blob} genau
+  // einmal. Erst loeschen, dann antworten. Unbekannt und
+  // abgelaufen sind nicht unterscheidbar (beide 404).
+  // Strenges Rate-Limit gegen Code-Raten (Brute Force).
+  if (url.pathname === '/pair/redeem' && request.method === 'POST') {
+    if (rateLimited('pair-redeem:' + pairIp(request), 10, 3600000))
+      return json({ok: false, error: 'zu viele Versuche'}, 429);
+    const r = await readJson(request, 4096);
+    if (!r) return json({ok: false, error: 'kein JSON'}, 400);
+    const keyHash = pairKeyHash(r.keyHash);
+    if (!keyHash)
+      return json({ok: false, error: 'Kopplung ungültig'}, 400);
+    const key = 'pair:' + keyHash;
+    const raw = await kv.get(key);
+    if (!raw)
+      return json({ok: false,
+        error: 'nicht gefunden oder abgelaufen'}, 404);
+    let rec = null;
+    try { rec = JSON.parse(raw); } catch (e) { /* kaputt: weg damit */ }
+    await kv.delete(key);
+    if (!rec || typeof rec.blob !== 'string' ||
+        !(rec.exp > Date.now()))
+      return json({ok: false,
+        error: 'nicht gefunden oder abgelaufen'}, 404);
+    return json({ok: true, blob: rec.blob});
   }
   return json({ok: false, error: 'nicht gefunden'}, 404);
 }
