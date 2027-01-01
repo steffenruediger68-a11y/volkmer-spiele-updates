@@ -1,12 +1,16 @@
 name = "homelife-schutz"
 main = "homelife-schutz-worker.mjs"
-compatibility_date = "2025-01-01"
+compatibility_date = "2026-12-30"
 workers_dev = true
+
+[durable_objects]
+bindings = [
+  { name = "PAIRS_DO", class_name = "PairStore" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PairStore"]
 
 [observability]
 enabled = false
-
-[[kv_namespaces]]
-binding = "PAIRS"
-id = "467178f16a464f3994654a0be2737846"
-# Home Life Browser: Kopplungs-Worker, KV-Binding PAIRS
